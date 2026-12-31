@@ -592,6 +592,28 @@ function requireDriver(req: AuthedRequest, res: Response, next: NextFunction): v
   next();
 }
 
+function requireBridgeSecret(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const bridgeSecret = getBridgeSecret();
+  if (!bridgeSecret) {
+    res.status(503).json({
+      ok: false,
+      error: 'SMARTFLOW_BRIDGE_SECRET is not configured on the server. Set it in your deployment environment variables first.',
+    });
+    return;
+  }
+  const providedBridge = extractBridgeHeader(req);
+  const bearer = extractBearer(req);
+  if (safeEqual(providedBridge, bridgeSecret) || safeEqual(bearer, bridgeSecret)) {
+    req.auth = { kind: 'bridge' };
+    next();
+    return;
+  }
+  res.status(401).json({
+    ok: false,
+    error: 'Admin bridge secret required. Provide a valid X-Bridge-Secret header or Bearer bridge secret.',
+  });
+}
+
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 64 * 1024 });
 const wsClients = new Map<WebSocket, ClientMeta>();
@@ -1345,7 +1367,13 @@ app.post('/api/auth/register', (req: Request, res: Response) => {
     return;
   }
   if (cleanVehicleId && !vehicles.has(cleanVehicleId)) {
-    res.status(400).json({ ok: false, error: `Ambulance unit ${cleanVehicleId} is not registered.` });
+    const validIds = Array.from(vehicles.keys()).join(', ');
+    res.status(400).json({
+      ok: false,
+      code: 'UNREGISTERED_VEHICLE',
+      error: `Ambulance unit ${cleanVehicleId} is not registered. Valid registered units: ${validIds}. Provision a new unit via POST /api/vehicles/register (X-Bridge-Secret required) or leave vehicleId blank for automatic assignment.`,
+      validVehicleIds: Array.from(vehicles.keys()),
+    });
     return;
   }
 
@@ -1406,6 +1434,98 @@ app.get('/api/vehicles', requireDriverOrBridge, (_req: AuthedRequest, res: Respo
       assignable: isVehicleAssignable(v),
       mappedAppVehicleId: getMappedAppVehicleId(v.vehicleId),
     })),
+  });
+});
+
+app.post('/api/vehicles/register', requireBridgeSecret, (req: AuthedRequest, res: Response) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`veh_reg:${ip}`, 20, 60_000)) {
+    res.status(429).json({ ok: false, error: 'Too many unit registration requests. Try again shortly.' });
+    return;
+  }
+
+  const body = (req.body || {}) as Record<string, unknown>;
+  const rawId = typeof body.vehicleId === 'string' ? body.vehicleId.trim().toUpperCase() : '';
+  if (!/^[A-Z0-9][A-Z0-9_-]{1,39}$/.test(rawId)) {
+    res.status(400).json({
+      ok: false,
+      error: 'Invalid vehicleId. Use 2-40 characters containing only A-Z, 0-9, hyphen (-), or underscore (_).',
+    });
+    return;
+  }
+  if (vehicles.has(rawId)) {
+    res.status(409).json({
+      ok: false,
+      code: 'VEHICLE_EXISTS',
+      error: `Ambulance unit ${rawId} is already registered.`,
+      vehicle: vehicles.get(rawId),
+    });
+    return;
+  }
+
+  const homeHospital = body.homeHospital !== undefined ? resolveHospitalId(body.homeHospital) : 'J1';
+  if (!homeHospital) {
+    res.status(400).json({
+      ok: false,
+      error: `Invalid homeHospital. Must be one of: ${VALID_HOSPITALS.join(', ')} (or a matching hospital name).`,
+    });
+    return;
+  }
+
+  const rawLabel = typeof body.label === 'string' && body.label.trim() ? body.label.trim().slice(0, 80) : `Ambulance Unit ${rawId}`;
+  const rawPlate = typeof body.plateNumber === 'string' && body.plateNumber.trim() ? body.plateNumber.trim().slice(0, 40) : rawId;
+  const rawSimVehicleId = typeof body.simVehicleId === 'string' && body.simVehicleId.trim() ? body.simVehicleId.trim().toUpperCase() : null;
+
+  if (rawSimVehicleId && !vehicles.has(rawSimVehicleId)) {
+    res.status(400).json({
+      ok: false,
+      error: `simVehicleId ${rawSimVehicleId} is not a registered simulator unit. Valid units: ${Array.from(vehicles.keys()).join(', ')}.`,
+    });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const record: VehicleRecord = {
+    vehicleId: rawId,
+    label: rawLabel,
+    plateNumber: rawPlate,
+    homeHospital,
+    status: 'AVAILABLE',
+    activeTripId: null,
+    lastUpdatedAt: now,
+  };
+  vehicles.set(rawId, record);
+
+  let mapping: VehicleMappingRecord | null = null;
+  if (rawSimVehicleId) {
+    const appKey = normalizeVehicleKey(rawId);
+    mapping = {
+      appVehicleKey: appKey,
+      appVehicleId: rawId,
+      simVehicleId: rawSimVehicleId,
+      plateNumber: rawPlate,
+      label: rawLabel,
+      driverId: null,
+      updatedAt: now,
+    };
+    vehicleMappings.set(appKey, mapping);
+    simToAppMapping.set(rawSimVehicleId, appKey);
+  }
+
+  console.info('[SMARTFLOW Bridge] Vehicle unit registered', {
+    vehicleId: rawId,
+    homeHospital,
+    mappedToSimVehicleId: rawSimVehicleId,
+  });
+
+  res.status(201).json({
+    ok: true,
+    vehicle: {
+      ...record,
+      assignable: isVehicleAssignable(record),
+      mappedAppVehicleId: getMappedAppVehicleId(record.vehicleId),
+    },
+    mapping,
   });
 });
 
