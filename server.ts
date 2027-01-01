@@ -115,6 +115,19 @@ interface DispatchDiagnostic {
   at: string;
 }
 
+interface DriverLocationRecord {
+  driverId: string;
+  driverName: string | null;
+  vehicleId: string | null;
+  tripId: string | null;
+  latitude: number;
+  longitude: number;
+  heading: number | null;
+  speed: number | null;
+  accuracy: number | null;
+  updatedAt: string;
+}
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
@@ -133,6 +146,7 @@ const vehicles = new Map<string, VehicleRecord>();
 const vehicleMappings = new Map<string, VehicleMappingRecord>(); // appVehicleKey -> mapping
 const simToAppMapping = new Map<string, string>(); // simVehicleId -> appVehicleKey
 const externalDispatchToTripId = new Map<string, string>(); // caller dispatchId -> tripId
+const driverLocations = new Map<string, DriverLocationRecord>(); // driverId -> latest GPS
 const trips = new Map<string, TripRecord>();
 const tripOrder: string[] = [];
 const MAX_TRIP_HISTORY = 100;
@@ -536,16 +550,23 @@ app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use(express.json({ limit: '64kb' }));
 
-// CORS without wildcard on authenticated routes
+const CAPACITOR_ORIGINS = new Set<string>([
+  'https://localhost',
+  'http://localhost',
+  'capacitor://localhost',
+  'ionic://localhost',
+]);
+
+// CORS without wildcard on authenticated routes (supports exact Capacitor WebView origins)
 app.use('/api', (req: Request, res: Response, next: NextFunction) => {
   const origin = req.headers.origin;
   if (typeof origin === 'string' && origin.length > 0) {
     const allowed = getAllowedOrigins();
-    if (isSameOrigin(req) || allowed.has(origin)) {
+    if (isSameOrigin(req) || allowed.has(origin) || CAPACITOR_ORIGINS.has(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Bridge-Secret, X-Requested-With');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     }
   }
   if (req.method === 'OPTIONS') {
@@ -664,7 +685,83 @@ function broadcastToConsumers(payload: unknown): void {
   }
 }
 
+function broadcastDriverLocation(location: DriverLocationRecord): void {
+  const raw = JSON.stringify({ type: 'location:driver', location });
+  for (const [ws, meta] of wsClients.entries()) {
+    if (!meta.authenticated || ws.readyState !== WebSocket.OPEN) continue;
+    // Bridge & simulator clients receive fleet updates; drivers only receive their own
+    if (meta.role === 'bridge' || meta.role === 'simulator' || meta.driverId === location.driverId) {
+      ws.send(raw);
+    }
+  }
+}
+
+function recordDriverLocation(params: {
+  body: Record<string, unknown>;
+  authKind: 'driver' | 'bridge';
+  driver: DriverRecord | null;
+}): { ok: true; location: DriverLocationRecord } | { ok: false; status: number; error: string } {
+  const { body, authKind, driver } = params;
+  const latRaw = body.latitude ?? body.lat;
+  const lngRaw = body.longitude ?? body.lng ?? body.lon;
+  const latitude = typeof latRaw === 'number' ? latRaw : Number(latRaw);
+  const longitude = typeof lngRaw === 'number' ? lngRaw : Number(lngRaw);
+
+  if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
+    return { ok: false, status: 400, error: 'Valid latitude (-90 to 90) is required.' };
+  }
+  if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+    return { ok: false, status: 400, error: 'Valid longitude (-180 to 180) is required.' };
+  }
+
+  // Authenticated drivers can only update their own driverId (prevents spoofing)
+  const driverId =
+    authKind === 'driver' && driver
+      ? driver.driverId
+      : typeof body.driverId === 'string' && body.driverId.trim()
+        ? body.driverId.trim().toLowerCase().slice(0, 80)
+        : '';
+  if (!driverId) {
+    return { ok: false, status: 400, error: 'driverId is required for bridge location updates.' };
+  }
+
+  const numOrNull = (val: unknown, min: number, max?: number): number | null => {
+    if (val === null || val === undefined || val === '') return null;
+    const n = typeof val === 'number' ? val : Number(val);
+    if (!Number.isFinite(n) || n < min || (max !== undefined && n > max)) return null;
+    return Math.round(n * 1000) / 1000;
+  };
+
+  const record: DriverLocationRecord = {
+    driverId,
+    driverName: driver?.name ?? (typeof body.driverName === 'string' ? body.driverName.trim().slice(0, 80) : null),
+    vehicleId:
+      typeof body.vehicleId === 'string' && body.vehicleId.trim()
+        ? body.vehicleId.trim().toUpperCase().slice(0, 40)
+        : driver?.assignedVehicleId ?? null,
+    tripId:
+      typeof body.tripId === 'string' && body.tripId.trim()
+        ? body.tripId.trim().slice(0, 80)
+        : activeTripId,
+    latitude: Math.round(latitude * 1_000_000) / 1_000_000,
+    longitude: Math.round(longitude * 1_000_000) / 1_000_000,
+    heading: numOrNull(body.heading, 0, 360),
+    speed: numOrNull(body.speed, 0),
+    accuracy: numOrNull(body.accuracy, 0),
+    updatedAt: new Date().toISOString(),
+  };
+
+  driverLocations.set(driverId, record);
+  broadcastDriverLocation(record);
+  return { ok: true, location: record };
+}
+
 function sendInitState(ws: WebSocket): void {
+  const meta = wsClients.get(ws);
+  const scopedLocations =
+    meta?.role === 'driver' && meta.driverId
+      ? [driverLocations.get(meta.driverId)].filter((l): l is DriverLocationRecord => Boolean(l))
+      : Array.from(driverLocations.values());
   sendJson(ws, {
     type: 'init',
     simConnected: getConnectedSimulators(true).length > 0,
@@ -674,6 +771,7 @@ function sendInitState(ws: WebSocket): void {
     hospitals: getHospitalCatalog(),
     vehicles: Array.from(vehicles.values()),
     vehicleMappings: Array.from(vehicleMappings.values()),
+    driverLocations: scopedLocations,
     latestTelemetry,
   });
 }
@@ -1259,6 +1357,23 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
           ...result.payload,
         });
       });
+      return;
+    }
+
+    // Authenticated mobile app / bridge live GPS updates over WebSocket
+    if (
+      (meta.role === 'driver' || meta.role === 'bridge') &&
+      (msg.type === 'driver:location' || msg.type === 'location:update')
+    ) {
+      const driverRec = meta.driverId ? drivers.get(meta.driverId) ?? null : null;
+      const result = recordDriverLocation({
+        body: msg,
+        authKind: meta.role === 'driver' ? 'driver' : 'bridge',
+        driver: driverRec,
+      });
+      sendJson(ws, result.ok
+        ? { type: 'location:ack', ok: true, location: result.location }
+        : { type: 'location:ack', ok: false, error: result.error });
     }
   });
 
@@ -1534,6 +1649,51 @@ app.get('/api/mappings', requireDriverOrBridge, (_req: AuthedRequest, res: Respo
     ok: true,
     mappings: Array.from(vehicleMappings.values()),
   });
+});
+
+// --- Authenticated Live Driver GPS Locations ---
+const handleDriverLocationPost = (req: AuthedRequest, res: Response) => {
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`loc:${ip}:${req.auth?.driver?.driverId ?? 'bridge'}`, 120, 60_000)) {
+    res.status(429).json({ ok: false, error: 'Too many location updates. Try again shortly.' });
+    return;
+  }
+  const result = recordDriverLocation({
+    body: (req.body || {}) as Record<string, unknown>,
+    authKind: req.auth!.kind,
+    driver: req.auth!.driver ?? null,
+  });
+  if (!result.ok) {
+    res.status(result.status).json({ ok: false, error: result.error });
+    return;
+  }
+  res.json({ ok: true, location: result.location });
+};
+
+app.post('/api/driver/location', requireDriverOrBridge, handleDriverLocationPost);
+app.post('/api/drivers/location', requireDriverOrBridge, handleDriverLocationPost);
+
+app.get('/api/drivers/locations', requireDriverOrBridge, (req: AuthedRequest, res: Response) => {
+  if (req.auth!.kind === 'driver' && req.auth!.driver) {
+    const own = driverLocations.get(req.auth!.driver.driverId);
+    res.json({ ok: true, locations: own ? [own] : [] });
+    return;
+  }
+  res.json({ ok: true, locations: Array.from(driverLocations.values()) });
+});
+
+app.get('/api/drivers/:driverId/location', requireDriverOrBridge, (req: AuthedRequest, res: Response) => {
+  const targetId = req.params.driverId.trim().toLowerCase();
+  if (req.auth!.kind === 'driver' && req.auth!.driver?.driverId !== targetId) {
+    res.status(403).json({ ok: false, error: 'Drivers may only access their own location.' });
+    return;
+  }
+  const loc = driverLocations.get(targetId);
+  if (!loc) {
+    res.status(404).json({ ok: false, error: 'No location reported for this driver yet.' });
+    return;
+  }
+  res.json({ ok: true, location: loc });
 });
 
 // --- Real Ambulance Dispatch (Automatic Vehicle Matching + Idempotency + Honest Failures) ---
